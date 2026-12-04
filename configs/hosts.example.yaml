@@ -1,0 +1,35 @@
+hosts:
+  - name: gpu-node-01
+    host: 192.168.10.21
+    port: 22
+    username: ubuntu
+    key_path: ~/.ssh/id_ed25519
+    timeout_sec: 8
+  - name: autodl-4090-01
+    host: connect.bjb1.seetacloud.com
+    port: 32512
+    username: root
+    key_path: ~/.ssh/autodl_ed25519
+    timeout_sec: 10
+  - name: gpu-node-02
+    host: 192.168.10.22
+    port: 22
+    username: ubuntu
+    password_env: GPU_NODE_02_SSH_PASSWORD
+    timeout_sec: 8
+
+idle_policy:
+  max_util_pct: 5.0
+  min_consecutive_samples: 3
+  zombie_mem_mb: 512
+
+guard_policy:
+  read_only_mode: false
+  protected_namespaces:
+    - kube-system
+    - kube-public
+    - kube-node-lease
+  max_replicas: 20
+  audit_log_path: data/audit.jsonl
+
+db_path: data/gpu_metrics.db
