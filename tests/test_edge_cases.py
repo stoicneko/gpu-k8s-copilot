@@ -152,6 +152,7 @@ def test_paramiko_runner_drains_output_before_waiting_for_exit(monkeypatch) -> N
 
     class FakeClient:
         def set_missing_host_key_policy(self, _policy) -> None: ...
+        def load_system_host_keys(self, _path) -> None: ...
         def connect(self, **_kwargs) -> None: ...
         def close(self) -> None: ...
 
@@ -189,6 +190,7 @@ def _fake_paramiko(monkeypatch, fail_exec: set[int] | None = None) -> dict:
             self.transport = Transport()
 
         def set_missing_host_key_policy(self, _policy) -> None: ...
+        def load_system_host_keys(self, _path) -> None: ...
 
         def connect(self, **_kwargs) -> None:
             stats["connects"] += 1
@@ -238,3 +240,34 @@ def test_paramiko_runner_reconnects_after_broken_connection(monkeypatch) -> None
         runner.run(host, "apps")
     assert runner.run(host, "apps") == (0, "apps", "")
     assert stats["connects"] == 2
+
+
+def test_paramiko_runner_rejects_unknown_hosts_by_default(monkeypatch, tmp_path) -> None:
+    import paramiko
+
+    from gpu_k8s_copilot.config import HostConfig
+    from gpu_k8s_copilot.gpu_monitor import ssh_runner
+
+    policies = []
+    _fake_paramiko(monkeypatch)
+    fake = ssh_runner.paramiko.SSHClient
+    monkeypatch.setattr(fake, "set_missing_host_key_policy", lambda _self, p: policies.append(p))
+    host = HostConfig(name="a", host="10.0.0.1")
+    ssh_runner.ParamikoSSHRunner(known_hosts=tmp_path / "kh").run(host, "gpu")
+    ssh_runner.ParamikoSSHRunner(trust_new_hosts=True, known_hosts=tmp_path / "kh").run(host, "gpu")
+    assert isinstance(policies[0], paramiko.RejectPolicy)
+    assert isinstance(policies[1], ssh_runner.AcceptNewPolicy)
+
+
+def test_accept_new_policy_appends_known_hosts_entry(tmp_path) -> None:
+    import paramiko
+
+    from gpu_k8s_copilot.gpu_monitor.ssh_runner import AcceptNewPolicy
+
+    known_hosts = tmp_path / "ssh" / "known_hosts"
+    known_hosts.parent.mkdir()
+    known_hosts.write_text("# keep me\n", encoding="utf-8")
+    key = paramiko.RSAKey.generate(1024)
+    AcceptNewPolicy(known_hosts).missing_host_key(None, "[10.0.0.1]:2222", key)
+    assert known_hosts.read_text(encoding="utf-8").startswith("# keep me\n")
+    assert paramiko.HostKeys(str(known_hosts)).lookup("[10.0.0.1]:2222")["ssh-rsa"] == key

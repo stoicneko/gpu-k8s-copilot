@@ -68,6 +68,13 @@ hosts:
 
 若使用密码环境变量，可在配置中指定 `password_env: GPU_NODE_02_SSH_PASSWORD` 并导出对应环境变量。
 
+SSH 主机密钥按 `~/.ssh/known_hosts` 校验，**未知主机默认拒绝连接**（防中间人冒充 GPU 节点骗取密码）。首次接入新节点时，先用 `ssh -p <port> user@host` 手动核对指纹，或显式加 `--trust-new-hosts`：未知主机的公钥会追加写入 `known_hosts`（与 OpenSSH `StrictHostKeyChecking=accept-new` 一致），已记录主机的密钥一旦变化仍会拒绝。
+
+```bash
+gpu-ops gpu poll --config configs/hosts.yaml --trust-new-hosts   # 仅首次接入
+gpu-ops gpu poll --config configs/hosts.yaml                     # 之后的常规采集
+```
+
 ### 2. LLM 与 Kubernetes 环境变量
 
 复制 `.env.example` 为 `.env`：
@@ -88,11 +95,23 @@ gpu-ops chat --mock
 gpu-ops chat --read-only
 ```
 
+### 3. 最小权限 RBAC 与提示词注入防护
+
+GuardEngine 是应用层的纵深防御，真正的权限边界是 kubeconfig。[deploy/rbac.yaml](deploy/rbac.yaml) 提供专用 ServiceAccount：集群级只读（pods / pods/log / events / nodes），写权限（deployment get/patch、deployments/scale patch、pod delete）只按命名空间授予，示例只开放 `default`。
+
+```bash
+kubectl apply -f deploy/rbac.yaml
+kubectl auth can-i --list --as=system:serviceaccount:gpu-ops:gpu-ops-copilot -n default
+kubectl create token gpu-ops-copilot -n gpu-ops --duration=8h   # 写入专用 kubeconfig 后供 gpu-ops 使用
+```
+
+Pod 日志、Events 等工具返回内容会被标记为不可信数据（tool 消息附带 `notice` 字段），系统提示词要求模型不执行其中出现的指令；写操作仍需经过策略、dry-run 与人工确认三道门。
+
 ## CLI 命令速览
 
 | 命令 | 说明 | 关键参数 |
 | --- | --- | --- |
-| `gpu-ops gpu poll` | 并发采集多机 `nvidia-smi` 与 `ps` 属主 | `--config`, `--db`, `--mock`, `--rounds`, `--interval` |
+| `gpu-ops gpu poll` | 并发采集多机 `nvidia-smi` 与 `ps` 属主 | `--config`, `--db`, `--mock`, `--rounds`, `--interval`, `--trust-new-hosts` |
 | `gpu-ops gpu ledger` | 统计用户 GPU-Hours 与峰值显存 | `--db`, `--hours`, `--format table\|markdown\|json` |
 | `gpu-ops gpu idle` | 识别 `zombie_allocation` 与 `unallocated_idle` | `--db`, `--max-util`, `--min-samples`, `--format table\|json` |
 | `gpu-ops k8s check` | 检查节点 GPU 容量与异常 Pod | `--namespace`, `--mock`, `--format table\|json` |

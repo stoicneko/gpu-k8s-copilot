@@ -97,6 +97,12 @@ def test_ops_copilot_multi_round_function_calling(tmp_path: Path) -> None:
     ]
     assert k8s.deployments[("default", "trainer-api")]["replicas"] == 2
 
+    final_messages = llm.seen_messages[-1]
+    assert "untrusted" in final_messages[0]["content"]
+    tool_msgs = [m for m in final_messages if m["role"] == "tool"]
+    assert len(tool_msgs) == 3
+    assert all(json.loads(m["content"])["notice"].startswith("Untrusted") for m in tool_msgs)
+
 
 def test_cli_smoke_commands() -> None:
     runner = CliRunner()

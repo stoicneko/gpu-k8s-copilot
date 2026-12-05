@@ -1,0 +1,77 @@
+# Least-privilege identity for gpu-ops (RealK8sBackend).
+# GuardEngine (policy -> server-side dry-run -> human confirmation) is defense in depth;
+# this RBAC is the real boundary: even a leaked kubeconfig can only do what is listed here.
+#
+#   kubectl apply -f deploy/rbac.yaml
+#   kubectl auth can-i --list --as=system:serviceaccount:gpu-ops:gpu-ops-copilot -n default
+#
+# Write access is granted per namespace: copy the Role + RoleBinding pair for each
+# namespace the copilot may change. Never bind it in kube-system or other protected namespaces.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gpu-ops
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gpu-ops-copilot
+  namespace: gpu-ops
+---
+# Read-only tools: list_abnormal_pods, get_pod_events, get_pod_logs, list_nodes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gpu-ops-copilot-read
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "nodes"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: gpu-ops-copilot-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: gpu-ops-copilot-read
+subjects:
+  - kind: ServiceAccount
+    name: gpu-ops-copilot
+    namespace: gpu-ops
+---
+# Mutating tools, scoped to one namespace: scale_deployment, restart_deployment, delete_pod.
+# Server-side dry-run needs the same verbs as the real call.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gpu-ops-copilot-ops
+  namespace: default
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gpu-ops-copilot-ops
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gpu-ops-copilot-ops
+subjects:
+  - kind: ServiceAccount
+    name: gpu-ops-copilot
+    namespace: gpu-ops

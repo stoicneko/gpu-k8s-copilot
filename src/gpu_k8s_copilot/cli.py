@@ -144,12 +144,19 @@ def gpu() -> None:
 @click.option("--mock", is_flag=True, help="Use built-in MockSSHRunner.")
 @click.option("--rounds", default=1, show_default=True, type=int)
 @click.option("--interval", default=0.0, show_default=True, type=float)
+@click.option(
+    "--trust-new-hosts",
+    is_flag=True,
+    help="Record unknown host keys in ~/.ssh/known_hosts on first contact "
+    "(default: reject hosts not already in known_hosts).",
+)
 def gpu_poll(
     config_path: str | None,
     db_path: str,
     mock: bool,
     rounds: int,
     interval: float,
+    trust_new_hosts: bool,
 ) -> None:
     """Poll GPU metrics from hosts via SSH (or mock runner) and save to SQLite."""
     app_cfg = load_hosts_config(config_path) if config_path else AppConfig()
@@ -159,7 +166,7 @@ def gpu_poll(
         runner = MockSSHRunner()
     else:
         hosts = app_cfg.hosts
-        runner = ParamikoSSHRunner()
+        runner = ParamikoSSHRunner(trust_new_hosts=trust_new_hosts)
 
     store = MetricsStore(effective_db)
     total_saved = 0

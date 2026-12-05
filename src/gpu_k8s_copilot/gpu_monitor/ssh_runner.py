@@ -20,17 +20,48 @@ class SSHRunner(Protocol):
         ...
 
 
+DEFAULT_KNOWN_HOSTS = Path("~/.ssh/known_hosts").expanduser()
+
+
+class AcceptNewPolicy(paramiko.MissingHostKeyPolicy):
+    """Trust-on-first-use, like `ssh -o StrictHostKeyChecking=accept-new`.
+
+    An unknown host's key is appended to known_hosts; a host whose key *changed*
+    never reaches this policy (Paramiko raises BadHostKeyException first).
+    """
+
+    def __init__(self, known_hosts: Path) -> None:
+        self.known_hosts = known_hosts
+        self._lock = threading.Lock()
+
+    def missing_host_key(self, client, hostname, key) -> None:
+        line = paramiko.hostkeys.HostKeyEntry([hostname], key).to_line()
+        with self._lock:
+            self.known_hosts.parent.mkdir(parents=True, exist_ok=True)
+            with self.known_hosts.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+
+
 class ParamikoSSHRunner:
     """SSH command runner backed by Paramiko with strict timeouts.
 
     One connection per host is kept open and reused for every command, so a poll
     (3 commands) pays the SSH handshake once instead of three times. Call close()
     when done.
+
+    Host keys are verified against known_hosts; unknown hosts are rejected unless
+    trust_new_hosts is set, in which case their keys are recorded on first contact.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self, trust_new_hosts: bool = False, known_hosts: Path = DEFAULT_KNOWN_HOSTS
+    ) -> None:
         self._clients: dict[tuple[str, int, str], paramiko.SSHClient] = {}
         self._lock = threading.Lock()
+        self.known_hosts = known_hosts
+        self._policy: paramiko.MissingHostKeyPolicy = (
+            AcceptNewPolicy(known_hosts) if trust_new_hosts else paramiko.RejectPolicy()
+        )
 
     def run(self, host: HostConfig, command: str) -> tuple[int, str, str]:
         """Run a command over the host's cached connection, connecting if needed."""
@@ -79,10 +110,11 @@ class ParamikoSSHRunner:
         if client is not None:
             client.close()
 
-    @staticmethod
-    def _connect(host: HostConfig) -> paramiko.SSHClient:
+    def _connect(self, host: HostConfig) -> paramiko.SSHClient:
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        if self.known_hosts.exists():
+            client.load_system_host_keys(str(self.known_hosts))
+        client.set_missing_host_key_policy(self._policy)
         password = os.getenv(host.password_env) if host.password_env else None
         key_filename = (
             str(Path(host.key_path).expanduser()) if host.key_path else None
