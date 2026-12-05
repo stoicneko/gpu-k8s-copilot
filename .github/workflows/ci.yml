@@ -19,3 +19,34 @@ jobs:
           cache: pip
       - run: pip install -e ".[dev]"
       - run: pytest -v
+
+  kind-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: gpu-ops-it
+      - name: Apply RBAC and fixtures
+        run: |
+          kubectl apply -f deploy/rbac.yaml
+          kubectl apply -f tests/integration/fixtures.yaml
+          kubectl rollout status deployment/it-web -n default --timeout=180s
+          kubectl rollout status deployment/it-web -n it-other --timeout=180s
+      - name: Build a kubeconfig for the least-privilege ServiceAccount
+        run: |
+          SA_CFG="$RUNNER_TEMP/sa.kubeconfig"
+          kubectl config view --raw --minify > "$SA_CFG"
+          kubectl --kubeconfig "$SA_CFG" config set-credentials gpu-ops-copilot \
+            --token="$(kubectl create token gpu-ops-copilot -n gpu-ops --duration=1h)"
+          kubectl --kubeconfig "$SA_CFG" config set-context --current --user=gpu-ops-copilot
+          kubectl --kubeconfig "$SA_CFG" auth can-i --list -n default
+      - name: RealK8sBackend integration tests (as the ServiceAccount)
+        env:
+          GPU_OPS_K8S_INTEGRATION: "1"
+        run: KUBECONFIG="$RUNNER_TEMP/sa.kubeconfig" pytest -v tests/integration

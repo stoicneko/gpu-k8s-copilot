@@ -104,6 +104,25 @@ def test_ops_copilot_multi_round_function_calling(tmp_path: Path) -> None:
     assert all(json.loads(m["content"])["notice"].startswith("Untrusted") for m in tool_msgs)
 
 
+def test_redact_secrets_masks_credentials_in_tool_output() -> None:
+    from gpu_k8s_copilot.agent.copilot import redact_secrets
+
+    log = (
+        "connecting DB_PASSWORD=hunter2 user=alice\n"
+        'config {"api_key": "abc123", "replicas": 3}\n'
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n"
+        "postgres://app:s3cr3t@db.internal:5432/prod\n"
+        "aws AKIAABCDEFGHIJKLMNOP and sk-proj-abcdefghijklmnopqrstuvwx\n"
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+    )
+    out = redact_secrets({"result": {"logs": [log]}, "status": "executed"})
+    text = out["result"]["logs"][0]
+    for secret in ("hunter2", "abc123", "eyJhbGci", "s3cr3t", "AKIAABCDEFGHIJKLMNOP", "sk-proj", "AAAA"):
+        assert secret not in text, secret
+    assert "user=alice" in text and '"replicas": 3' in text and "db.internal:5432" in text
+    assert out["status"] == "executed"
+
+
 def test_cli_smoke_commands() -> None:
     runner = CliRunner()
     with runner.isolated_filesystem():

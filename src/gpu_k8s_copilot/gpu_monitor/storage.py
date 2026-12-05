@@ -150,6 +150,24 @@ class MetricsStore:
                             )
         return inserted
 
+    def prune(self, keep_days: float) -> int:
+        """Delete samples older than keep_days (process rows cascade); return the count."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=keep_days)
+        with self._get_conn() as conn:
+            with conn:
+                cur = conn.execute(
+                    "DELETE FROM gpu_samples WHERE polled_at < ?", (cutoff.isoformat(),)
+                )
+        return cur.rowcount
+
+    def latest_poll_by_host(self) -> dict[str, datetime]:
+        """Return each host's newest sample time (failed polls record nothing)."""
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT host_name, MAX(polled_at) AS last FROM gpu_samples GROUP BY host_name"
+            ).fetchall()
+        return {str(r["host_name"]): _parse_utc_iso(str(r["last"])) for r in rows}
+
     def summarize_user_gpu_hours(
         self,
         hours: float = 24.0,
@@ -214,8 +232,11 @@ class MetricsStore:
                 owners_mem = procs_by_sample.get(sample_id)
                 if not owners_mem:
                     continue
-                share = 1.0 / len(owners_mem)
+                # Split a shared card by each user's share of process memory; fall
+                # back to an even split when memory is unknown (nvidia-smi [N/A] -> 0).
+                total_mem = sum(owners_mem.values())
                 for username, mem_mb in owners_mem.items():
+                    share = mem_mb / total_mem if total_mem > 0 else 1.0 / len(owners_mem)
                     user_hours[username] += share * (delta_sec / 3600.0)
                     user_samples[username] += 1
                     user_util_sum[username] += util_pct

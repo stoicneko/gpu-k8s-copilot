@@ -221,6 +221,48 @@ def gpu_idle(db_path: str, max_util: float, min_samples: int, fmt: str) -> None:
     click.echo(render_idle_alerts(alerts, fmt=fmt))
 
 
+@gpu.command("prune")
+@click.option("--db", "db_path", default="data/gpu_metrics.db", show_default=True)
+@click.option("--keep-days", default=30.0, show_default=True, type=click.FloatRange(min=0))
+def gpu_prune(db_path: str, keep_days: float) -> None:
+    """Delete samples older than --keep-days (export the ledger first if you need it)."""
+    deleted = MetricsStore(db_path).prune(keep_days)
+    click.echo(f"Deleted {deleted} GPU sample(s) older than {keep_days:g} day(s) from {db_path}.")
+
+
+@gpu.command("health")
+@click.option("--db", "db_path", default="data/gpu_metrics.db", show_default=True)
+@click.option(
+    "--config", "config_path", type=click.Path(exists=True), default=None,
+    help="Host inventory; hosts listed here but never sampled count as stale.",
+)
+@click.option(
+    "--max-age-sec", default=None, type=click.IntRange(min=1),
+    help="Stale threshold (default: idle_policy.stale_after_sec, 900).",
+)
+def gpu_health(db_path: str, config_path: str | None, max_age_sec: int | None) -> None:
+    """Collector heartbeat: exit 2 if any host has no sample newer than --max-age-sec."""
+    app_cfg = load_hosts_config(config_path) if config_path else AppConfig()
+    max_age = max_age_sec or app_cfg.idle_policy.stale_after_sec
+    latest = MetricsStore(db_path).latest_poll_by_host()
+    expected = [h.name for h in app_cfg.hosts] or sorted(latest)
+    now = datetime.now(timezone.utc)
+    stale = 0
+    for name in expected:
+        last = latest.get(name)
+        age = (now - last).total_seconds() if last else None
+        ok = age is not None and age <= max_age
+        stale += not ok
+        seen = f"last sample {age:.0f}s ago" if age is not None else "never sampled"
+        click.echo(f"{'OK   ' if ok else 'STALE'} {name}: {seen}")
+    if not expected:
+        click.echo(f"No samples in {db_path}.")
+        sys.exit(2)
+    if stale:
+        click.echo(f"{stale} host(s) stale (threshold {max_age}s).")
+        sys.exit(2)
+
+
 @main.group()
 def k8s() -> None:
     """Kubernetes cluster diagnostics."""

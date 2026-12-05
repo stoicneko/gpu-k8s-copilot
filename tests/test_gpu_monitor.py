@@ -150,3 +150,80 @@ def test_detect_idle_gpus_zombie_vs_unallocated(tmp_path) -> None:
     assert by_key[("gpu-node-02", 0)].owners == ["bob"]
     assert by_key[("gpu-node-01", 1)].category == "unallocated_idle"
     assert by_key[("gpu-node-02", 1)].category == "unallocated_idle"
+
+
+def _shared_card_result(ts: datetime, procs: list[tuple[str, float]], host: str = "gpu-node-01") -> HostPollResult:
+    return HostPollResult(
+        host_name=host,
+        polled_at=ts,
+        cards=[
+            GPUCardMetrics(
+                index=0,
+                uuid="GPU-1",
+                name="RTX 4090",
+                util_pct=50.0,
+                mem_used_mb=sum(mem for _, mem in procs),
+                mem_total_mb=24564.0,
+                processes=[
+                    GPUProcess(pid=1000 + i, username=user, mem_used_mb=mem, elapsed_sec=60, command="python")
+                    for i, (user, mem) in enumerate(procs)
+                ],
+            )
+        ],
+    )
+
+
+def test_shared_card_hours_split_by_memory_share(tmp_path) -> None:
+    store = MetricsStore(tmp_path / "shared.db")
+    now = datetime.now(timezone.utc)
+    store.record_poll_results([_shared_card_result(now, [("alice", 20000.0), ("bob", 5000.0)])])
+    hours = {r.username: r.gpu_hours for r in store.summarize_user_gpu_hours(default_interval_sec=3600)}
+    assert hours == {"alice": 0.8, "bob": 0.2}
+
+
+def test_shared_card_falls_back_to_even_split_when_memory_unknown(tmp_path) -> None:
+    store = MetricsStore(tmp_path / "shared-na.db")
+    now = datetime.now(timezone.utc)
+    store.record_poll_results([_shared_card_result(now, [("alice", 0.0), ("bob", 0.0)])])
+    hours = {r.username: r.gpu_hours for r in store.summarize_user_gpu_hours(default_interval_sec=3600)}
+    assert hours == {"alice": 0.5, "bob": 0.5}
+
+
+def test_prune_deletes_old_samples_and_their_processes(tmp_path) -> None:
+    store = MetricsStore(tmp_path / "prune.db")
+    now = datetime.now(timezone.utc)
+    store.record_poll_results(
+        [_shared_card_result(now - timedelta(days=40), [("alice", 100.0)]),
+         _shared_card_result(now, [("bob", 100.0)])]
+    )
+    assert store.prune(keep_days=30) == 1
+    assert store.prune(keep_days=30) == 0
+    with store._get_conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gpu_process_samples").fetchone()[0] == 1
+    assert [r.username for r in store.summarize_user_gpu_hours(hours=24 * 365)] == ["bob"]
+
+
+def test_gpu_health_reports_stale_and_missing_hosts(tmp_path) -> None:
+    from click.testing import CliRunner
+
+    from gpu_k8s_copilot.cli import main
+
+    db = tmp_path / "health.db"
+    now = datetime.now(timezone.utc)
+    MetricsStore(db).record_poll_results(
+        [_shared_card_result(now, [("a", 1.0)], host="fresh"),
+         _shared_card_result(now - timedelta(hours=1), [("a", 1.0)], host="old")]
+    )
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(
+        "hosts:\n  - {name: fresh, host: 10.0.0.1}\n  - {name: old, host: 10.0.0.2}\n"
+        "  - {name: never, host: 10.0.0.3}\n",
+        encoding="utf-8",
+    )
+    res = CliRunner().invoke(main, ["gpu", "health", "--db", str(db), "--config", str(cfg)])
+    assert res.exit_code == 2
+    assert "OK    fresh" in res.output and "STALE old" in res.output
+    assert "STALE never: never sampled" in res.output
+
+    res = CliRunner().invoke(main, ["gpu", "health", "--db", str(db), "--max-age-sec", "7200"])
+    assert res.exit_code == 0, res.output

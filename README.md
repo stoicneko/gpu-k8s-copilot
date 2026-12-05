@@ -107,13 +107,17 @@ kubectl create token gpu-ops-copilot -n gpu-ops --duration=8h   # 写入专用 k
 
 Pod 日志、Events 等工具返回内容会被标记为不可信数据（tool 消息附带 `notice` 字段），系统提示词要求模型不执行其中出现的指令；写操作仍需经过策略、dry-run 与人工确认三道门。
 
+工具结果发往大模型 API 之前会先脱敏：`password=` / `token:` / `api_key` 一类键值、`Bearer` 令牌、URL 中的密码、私钥块、AWS AK 与 `sk-` 格式密钥都会替换为 `[REDACTED]`（本地 trace 与审计日志不受影响）。如需数据不出内网，把 `OPENAI_BASE_URL` 指向本地或私有化部署的 OpenAI 兼容模型即可。
+
 ## CLI 命令速览
 
 | 命令 | 说明 | 关键参数 |
 | --- | --- | --- |
 | `gpu-ops gpu poll` | 并发采集多机 `nvidia-smi` 与 `ps` 属主 | `--config`, `--db`, `--mock`, `--rounds`, `--interval`, `--trust-new-hosts` |
-| `gpu-ops gpu ledger` | 统计用户 GPU-Hours 与峰值显存 | `--db`, `--hours`, `--format table\|markdown\|json` |
+| `gpu-ops gpu ledger` | 统计用户 GPU-Hours 与峰值显存（多人共卡按各自进程显存占比分摊，显存未知时平分） | `--db`, `--hours`, `--format table\|markdown\|json` |
 | `gpu-ops gpu idle` | 识别 `zombie_allocation` 与 `unallocated_idle` | `--db`, `--max-util`, `--min-samples`, `--format table\|json` |
+| `gpu-ops gpu prune` | 按保留天数删除旧样本（进程样本级联删除） | `--db`, `--keep-days`（默认 30） |
+| `gpu-ops gpu health` | 采集心跳：任一主机最新样本超时或从未采到即退出码 2，可直接接 cron 告警 | `--db`, `--config`, `--max-age-sec`（默认 900） |
 | `gpu-ops k8s check` | 检查节点 GPU 容量与异常 Pod | `--namespace`, `--mock`, `--format table\|json` |
 | `gpu-ops guard demo` | 离线演示三层写入安全护栏 | `--mock`, `--read-only` |
 | `gpu-ops chat` | 启动交互式或脚本演示 Copilot | `--mock`, `--read-only`, `--db`, `--scripted-demo` |
@@ -154,3 +158,5 @@ $ gpu-ops gpu idle --max-util 5 --min-samples 3 --format json
 ```bash
 pytest -v
 ```
+
+CI 另有 `kind-integration` 任务：用 kind 起集群，应用 [deploy/rbac.yaml](deploy/rbac.yaml) 与 [tests/integration/fixtures.yaml](tests/integration/fixtures.yaml)，再以最小权限 ServiceAccount 的身份运行 [tests/integration](tests/integration)，覆盖 RealK8sBackend 的只读工具、dry-run 不落地、真实扩缩容，以及授权命名空间之外的写操作被 RBAC 以 403 拒绝。本地默认跳过（需 `GPU_OPS_K8S_INTEGRATION=1` 与可用集群）。
