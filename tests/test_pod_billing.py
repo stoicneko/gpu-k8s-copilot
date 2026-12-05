@@ -96,3 +96,35 @@ def test_cli_poll_resolve_pods_then_ledger_by_pod(tmp_path) -> None:
     res = runner.invoke(main, ["gpu", "ledger", "--db", db, "--by", "pod", "--format", "json"])
     assert res.exit_code == 0, res.output
     assert "ml-team/llama-finetune-0" in res.output and "host:bob" in res.output
+
+
+def test_cli_poll_resolve_pods_keeps_collecting_without_kubeconfig(tmp_path, monkeypatch) -> None:
+    import gpu_k8s_copilot.cli as cli
+
+    class FakeParamiko:  # real-host code path, mock data, no network
+        def __init__(self, **_kwargs) -> None:
+            self._mock = MockSSHRunner()
+
+        def run(self, host, command):
+            return self._mock.run(host, command)
+
+        def close(self) -> None: ...
+
+    def no_cluster():
+        raise RuntimeError("Service host/port is not set.")
+
+    monkeypatch.setattr(cli, "ParamikoSSHRunner", FakeParamiko)
+    monkeypatch.setattr(cli, "RealK8sBackend", no_cluster)
+    cfg = tmp_path / "hosts.yaml"
+    cfg.write_text(
+        "hosts:\n  - {name: gpu-node-01, host: 10.0.10.11}\n  - {name: gpu-node-02, host: 10.0.10.12}\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "nokube.db"
+    res = CliRunner().invoke(main, ["gpu", "poll", "--config", str(cfg), "--db", str(db), "--resolve-pods"])
+    assert res.exit_code == 0, res.output
+    assert "could not resolve pod names" in res.stderr
+    assert "Recorded 4 GPU sample(s)" in res.stdout
+    # UIDs are still stored, so the pod shows up once names can be resolved later.
+    owners = [r.username for r in MetricsStore(db).summarize_user_gpu_hours(group_by="pod")]
+    assert "pod-uid:6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b" in owners

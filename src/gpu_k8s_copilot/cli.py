@@ -180,7 +180,10 @@ def gpu_poll(
     store = MetricsStore(effective_db)
     k8s_backend = None
     if resolve_pods:
-        k8s_backend = MockK8sBackend() if isinstance(runner, MockSSHRunner) else RealK8sBackend()
+        try:  # no kubeconfig / unreachable cluster: still collect, UIDs stay stored
+            k8s_backend = MockK8sBackend() if isinstance(runner, MockSSHRunner) else RealK8sBackend()
+        except Exception as exc:
+            click.echo(f"WARN: could not resolve pod names: {exc}", err=True)
     total_saved = 0
     latest_results = []
     try:
