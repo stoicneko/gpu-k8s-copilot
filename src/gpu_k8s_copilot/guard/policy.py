@@ -43,6 +43,7 @@ class GuardDecision(BaseModel):
         "validation_failed",
         "dry_run_failed",
         "rejected_by_user",
+        "execution_failed",
     ]
     tool_name: str
     access_level: ToolAccessLevel
@@ -95,7 +96,17 @@ class GuardEngine:
         validated_dict = validated.model_dump()
 
         if spec.access_level == ToolAccessLevel.READ_ONLY:
-            result = spec.handler(**validated_dict)
+            try:
+                result = spec.handler(**validated_dict)
+            except Exception as exc:
+                decision = GuardDecision(
+                    status="execution_failed",
+                    tool_name=tool_name,
+                    access_level=spec.access_level,
+                    reason=f"Tool error: {exc}",
+                )
+                self._write_audit(decision, validated_dict)
+                return decision
             decision = GuardDecision(
                 status="executed",
                 tool_name=tool_name,
@@ -177,7 +188,26 @@ class GuardEngine:
             self._write_audit(decision, validated_dict)
             return decision
 
-        result = spec.handler(**validated_dict)
+        try:
+            result = spec.handler(**validated_dict)
+            error = (
+                str(result.get("message") or "Mutation rejected by cluster.")
+                if isinstance(result, dict) and result.get("dry_run_passed") is False
+                else None
+            )
+        except Exception as exc:
+            result, error = None, f"Tool error: {exc}"
+        if error is not None:
+            decision = GuardDecision(
+                status="execution_failed",
+                tool_name=tool_name,
+                access_level=spec.access_level,
+                preview=preview,
+                result=result,
+                reason=error,
+            )
+            self._write_audit(decision, validated_dict)
+            return decision
         decision = GuardDecision(
             status="executed",
             tool_name=tool_name,

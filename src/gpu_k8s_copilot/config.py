@@ -27,7 +27,7 @@ class IdlePolicy(BaseModel):
     """Thresholds for detecting idle and zombie-allocated GPUs."""
 
     max_util_pct: float = 5.0
-    min_consecutive_samples: int = 3
+    min_consecutive_samples: int = Field(default=3, ge=1)
     zombie_mem_mb: int = 512
 
 

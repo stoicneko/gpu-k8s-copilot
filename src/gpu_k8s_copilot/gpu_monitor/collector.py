@@ -22,7 +22,7 @@ APPS_QUERY_CMD = (
     "nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory "
     "--format=csv,noheader,nounits"
 )
-PS_CMD_TEMPLATE = "ps -o pid=,user=,etimes=,comm= -p {pids}"
+PS_CMD_TEMPLATE = "ps -o pid=,user:64=,etimes=,comm= -p {pids}"
 
 _NA_TOKENS = {"", "[N/A]", "N/A", "[Not Supported]", "Not Supported", "-"}
 
