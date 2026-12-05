@@ -54,14 +54,23 @@ def test_read_tools_see_nodes_crashing_pod_events_and_logs(backend) -> None:
 
     assert _eventually(lambda: backend.get_pod_events("it-crash", "default"))
 
-    def previous_log_ready() -> bool:
-        try:  # 400 until the container has restarted at least once
-            return "hunter2" in (backend.get_pod_logs("it-crash", "default", previous=True)["logs"] or "")
-        except Exception:
-            return False
+    # A crash-looping container's output is under the current or the previous
+    # instance depending on timing; keep the last API error for the failure message.
+    errors: list[str] = []
 
-    assert _eventually(previous_log_ready), "previous container log never became readable"
-    raw = backend.get_pod_logs("it-crash", "default", previous=True)
+    def crash_log() -> dict[str, Any] | None:
+        for previous in (False, True):
+            try:
+                res = backend.get_pod_logs("it-crash", "default", previous=previous)
+            except Exception as exc:
+                errors.append(f"previous={previous}: {exc}")
+                continue
+            if "hunter2" in (res["logs"] or ""):
+                return res
+        return None
+
+    raw = _eventually(crash_log)
+    assert raw, f"crash log never readable; last errors: {errors[-2:]}"
     assert "hunter2" not in str(redact_secrets(raw))
 
 
@@ -87,15 +96,26 @@ def test_cgroup_parser_finds_real_pod_uids_on_the_kind_node(backend) -> None:
     node = os.getenv("KIND_NODE_CONTAINER")
     if not node:
         pytest.skip("KIND_NODE_CONTAINER not set")
-    out = subprocess.run(
-        ["docker", "exec", node, "sh", "-c", "grep -H . /proc/[0-9]*/cgroup 2>/dev/null"],
-        capture_output=True, text=True, check=False,
-    ).stdout
-    found = set(parse_pod_uids(out).values())
+    def node_uids() -> set[str]:
+        out = subprocess.run(
+            ["docker", "exec", node, "sh", "-c", "grep -H . /proc/[0-9]*/cgroup 2>/dev/null"],
+            capture_output=True, text=True, check=False,
+        ).stdout
+        return set(parse_pod_uids(out).values())
+
+    def running_it_web() -> set[str]:
+        # The scale test above may leave a terminating replica behind; skip it.
+        pods = backend.core_v1.list_namespaced_pod("default", label_selector="app=it-web").items
+        return {
+            p.metadata.uid for p in pods
+            if p.status.phase == "Running" and p.metadata.deletion_timestamp is None
+        }
+
+    assert _eventually(lambda: running_it_web() and running_it_web() <= node_uids()), (
+        f"running it-web pods {running_it_web()} not all in node cgroups {node_uids()}"
+    )
     index = backend.pod_uid_index()  # as the ServiceAccount: needs only `list pods`
-    it_web = {uid for uid, (ns, name) in index.items() if ns == "default" and name.startswith("it-web-")}
-    assert it_web, index
-    assert it_web <= found, f"pod UIDs {it_web} not found in node cgroups"
+    assert all(index[uid][1].startswith("it-web-") for uid in running_it_web())
 
 
 def test_rbac_forbids_writes_outside_the_granted_namespace(backend) -> None:
