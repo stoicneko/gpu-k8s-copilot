@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 
+from pydantic import BaseModel
 from rich.console import Console
 from rich.table import Table
 
@@ -29,12 +30,31 @@ def _render_markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join([header_line, sep_line, *body])
 
 
+def _render(
+    fmt: str,
+    title: str,
+    models: list[BaseModel],
+    headers: list[str],
+    rows: list[list[str]],
+) -> str:
+    """Render the same data as JSON (from the models), Markdown, or a Rich table."""
+    if fmt == "json":
+        payload = [m.model_dump(mode="json") for m in models]
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+    if fmt == "markdown":
+        return _render_markdown_table(headers, rows)
+    if fmt == "table":
+        table = Table(title=title)
+        for col in headers:
+            table.add_column(col)
+        for row in rows:
+            table.add_row(*row)
+        return _render_rich_table(table)
+    raise ValueError(f"Unsupported format: {fmt}")
+
+
 def render_poll_results(results: list[HostPollResult], fmt: str = "table") -> str:
     """Render host GPU poll results as Rich table, Markdown, or JSON."""
-    if fmt == "json":
-        payload = [r.model_dump(mode="json") for r in results]
-        return json.dumps(payload, ensure_ascii=False, indent=2)
-
     headers = ["Host", "GPU", "Model", "Util%", "Memory (MiB)", "Temp(C)", "Owners / Error"]
     rows: list[list[str]] = []
     for res in results:
@@ -58,24 +78,11 @@ def render_poll_results(results: list[HostPollResult], fmt: str = "table") -> st
                 ]
             )
 
-    if fmt == "markdown":
-        return _render_markdown_table(headers, rows)
-    if fmt == "table":
-        table = Table(title="GPU Cluster Snapshot")
-        for col in headers:
-            table.add_column(col)
-        for row in rows:
-            table.add_row(*row)
-        return _render_rich_table(table)
-    raise ValueError(f"Unsupported format: {fmt}")
+    return _render(fmt, "GPU Cluster Snapshot", results, headers, rows)
 
 
 def render_user_ledger(rows: list[UserUsageRow], fmt: str = "table") -> str:
     """Render per-user GPU-hour accounting summary."""
-    if fmt == "json":
-        payload = [r.model_dump(mode="json") for r in rows]
-        return json.dumps(payload, ensure_ascii=False, indent=2)
-
     headers = ["User", "GPU-Hours", "Active Samples", "Avg Util%", "Peak Mem (MiB)"]
     table_rows = [
         [
@@ -88,24 +95,11 @@ def render_user_ledger(rows: list[UserUsageRow], fmt: str = "table") -> str:
         for row in rows
     ]
 
-    if fmt == "markdown":
-        return _render_markdown_table(headers, table_rows)
-    if fmt == "table":
-        table = Table(title="User GPU-Hour Ledger")
-        for col in headers:
-            table.add_column(col)
-        for row in table_rows:
-            table.add_row(*row)
-        return _render_rich_table(table)
-    raise ValueError(f"Unsupported format: {fmt}")
+    return _render(fmt, "User GPU-Hour Ledger", rows, headers, table_rows)
 
 
 def render_idle_alerts(alerts: list[IdleGPUAlert], fmt: str = "table") -> str:
     """Render detected idle and zombie-allocated GPUs."""
-    if fmt == "json":
-        payload = [a.model_dump(mode="json") for a in alerts]
-        return json.dumps(payload, ensure_ascii=False, indent=2)
-
     headers = [
         "Host",
         "GPU",
@@ -130,13 +124,4 @@ def render_idle_alerts(alerts: list[IdleGPUAlert], fmt: str = "table") -> str:
         for a in alerts
     ]
 
-    if fmt == "markdown":
-        return _render_markdown_table(headers, table_rows)
-    if fmt == "table":
-        table = Table(title="Idle / Zombie GPU Alerts")
-        for col in headers:
-            table.add_column(col)
-        for row in table_rows:
-            table.add_row(*row)
-        return _render_rich_table(table)
-    raise ValueError(f"Unsupported format: {fmt}")
+    return _render(fmt, "Idle / Zombie GPU Alerts", alerts, headers, table_rows)

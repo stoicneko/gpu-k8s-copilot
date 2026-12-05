@@ -69,154 +69,109 @@ class GuardEngine:
         self, tool_name: str, raw_args: dict[str, Any] | None = None
     ) -> GuardDecision:
         """Validate and execute a registered tool through the safety gates."""
-        args_input = raw_args if raw_args is not None else {}
+        args = raw_args if raw_args is not None else {}
         spec = self.registry.get(tool_name)
         if spec is None:
-            decision = GuardDecision(
-                status="validation_failed",
-                tool_name=tool_name,
-                access_level=ToolAccessLevel.READ_ONLY,
-                reason=f"Unknown tool: {tool_name}",
+            return self._decide(
+                "validation_failed", tool_name, ToolAccessLevel.READ_ONLY, args,
+                f"Unknown tool: {tool_name}",
             )
-            self._write_audit(decision, args_input)
-            return decision
+        level = spec.access_level
 
         try:
-            validated = spec.args_schema.model_validate(args_input)
+            args = spec.args_schema.model_validate(args).model_dump()
         except ValidationError as exc:
-            decision = GuardDecision(
-                status="validation_failed",
-                tool_name=tool_name,
-                access_level=spec.access_level,
-                reason=str(exc),
-            )
-            self._write_audit(decision, args_input)
-            return decision
+            return self._decide("validation_failed", tool_name, level, args, str(exc))
 
-        validated_dict = validated.model_dump()
-
-        if spec.access_level == ToolAccessLevel.READ_ONLY:
+        if level == ToolAccessLevel.READ_ONLY:
             try:
-                result = spec.handler(**validated_dict)
+                result = spec.handler(**args)
             except Exception as exc:
-                decision = GuardDecision(
-                    status="execution_failed",
-                    tool_name=tool_name,
-                    access_level=spec.access_level,
-                    reason=f"Tool error: {exc}",
+                return self._decide(
+                    "execution_failed", tool_name, level, args, f"Tool error: {exc}"
                 )
-                self._write_audit(decision, validated_dict)
-                return decision
-            decision = GuardDecision(
-                status="executed",
-                tool_name=tool_name,
-                access_level=spec.access_level,
+            return self._decide(
+                "executed", tool_name, level, args, "read-only tool executed",
                 result=result,
-                reason="read-only tool executed",
             )
-            self._write_audit(decision, validated_dict)
-            return decision
 
         # Gate 1: Policy checks (read-only mode, protected namespaces, replica ceiling)
-        policy_block = self._check_mutating_policy(validated_dict)
+        policy_block = self._check_mutating_policy(args)
         if policy_block is not None:
             status, reason = policy_block
-            decision = GuardDecision(
-                status=status,
-                tool_name=tool_name,
-                access_level=spec.access_level,
-                reason=reason,
-            )
-            self._write_audit(decision, validated_dict)
-            return decision
+            return self._decide(status, tool_name, level, args, reason)
 
         # Gate 2: Mandatory dry-run preview before touching cluster state
         if spec.dry_run_handler is None:
-            decision = GuardDecision(
-                status="dry_run_failed",
-                tool_name=tool_name,
-                access_level=spec.access_level,
-                reason="Mutating tool has no dry_run_handler configured.",
+            return self._decide(
+                "dry_run_failed", tool_name, level, args,
+                "Mutating tool has no dry_run_handler configured.",
             )
-            self._write_audit(decision, validated_dict)
-            return decision
-
         try:
-            dry_res = spec.dry_run_handler(**validated_dict)
+            dry_res = spec.dry_run_handler(**args)
         except Exception as exc:
-            decision = GuardDecision(
-                status="dry_run_failed",
-                tool_name=tool_name,
-                access_level=spec.access_level,
-                reason=f"Dry-run error: {exc}",
+            return self._decide(
+                "dry_run_failed", tool_name, level, args, f"Dry-run error: {exc}"
             )
-            self._write_audit(decision, validated_dict)
-            return decision
-
         preview = str(
-            dry_res.get("preview")
-            or dry_res.get("message")
-            or f"{tool_name}({validated_dict})"
+            dry_res.get("preview") or dry_res.get("message") or f"{tool_name}({args})"
         )
         if not dry_res.get("dry_run_passed", True):
-            decision = GuardDecision(
-                status="dry_run_failed",
-                tool_name=tool_name,
-                access_level=spec.access_level,
-                preview=preview,
-                result=dry_res,
-                reason=str(dry_res.get("message") or "Dry-run rejected mutation."),
+            return self._decide(
+                "dry_run_failed", tool_name, level, args,
+                str(dry_res.get("message") or "Dry-run rejected mutation."),
+                preview=preview, result=dry_res,
             )
-            self._write_audit(decision, validated_dict)
-            return decision
 
         # Gate 3: Fail-closed human confirmation
-        approved = (
-            bool(self.confirm_fn(preview, tool_name, validated_dict))
-            if self.confirm_fn is not None
-            else False
+        approved = self.confirm_fn is not None and bool(
+            self.confirm_fn(preview, tool_name, args)
         )
         if not approved:
-            decision = GuardDecision(
-                status="rejected_by_user",
-                tool_name=tool_name,
-                access_level=spec.access_level,
-                preview=preview,
-                result=dry_res,
-                reason="Human confirmation declined or unavailable (fail-closed).",
+            return self._decide(
+                "rejected_by_user", tool_name, level, args,
+                "Human confirmation declined or unavailable (fail-closed).",
+                preview=preview, result=dry_res,
             )
-            self._write_audit(decision, validated_dict)
-            return decision
 
         try:
-            result = spec.handler(**validated_dict)
-            error = (
-                str(result.get("message") or "Mutation rejected by cluster.")
-                if isinstance(result, dict) and result.get("dry_run_passed") is False
-                else None
-            )
+            result = spec.handler(**args)
         except Exception as exc:
-            result, error = None, f"Tool error: {exc}"
-        if error is not None:
-            decision = GuardDecision(
-                status="execution_failed",
-                tool_name=tool_name,
-                access_level=spec.access_level,
+            return self._decide(
+                "execution_failed", tool_name, level, args, f"Tool error: {exc}",
                 preview=preview,
-                result=result,
-                reason=error,
             )
-            self._write_audit(decision, validated_dict)
-            return decision
+        if isinstance(result, dict) and result.get("dry_run_passed") is False:
+            return self._decide(
+                "execution_failed", tool_name, level, args,
+                str(result.get("message") or "Mutation rejected by cluster."),
+                preview=preview, result=result,
+            )
+        return self._decide(
+            "executed", tool_name, level, args, "mutating tool confirmed and executed",
+            preview=preview, result=result,
+        )
+
+    def _decide(
+        self,
+        status: str,
+        tool_name: str,
+        access_level: ToolAccessLevel,
+        args: dict[str, Any],
+        reason: str,
+        preview: str | None = None,
+        result: Any = None,
+    ) -> GuardDecision:
+        """Build a decision and append it to the audit log."""
         decision = GuardDecision(
-            status="executed",
+            status=status,
             tool_name=tool_name,
-            access_level=spec.access_level,
+            access_level=access_level,
             preview=preview,
             result=result,
-            reason="mutating tool confirmed and executed",
+            reason=reason,
         )
-        self._write_audit(decision, validated_dict)
+        self._write_audit(decision, args)
         return decision
 
     def _check_mutating_policy(
