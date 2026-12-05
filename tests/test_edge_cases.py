@@ -161,3 +161,80 @@ def test_paramiko_runner_drains_output_before_waiting_for_exit(monkeypatch) -> N
     monkeypatch.setattr(ssh_runner.paramiko, "SSHClient", FakeClient)
     rc, out, _ = ssh_runner.ParamikoSSHRunner().run(HostConfig(name="h", host="h"), "true")
     assert (rc, out) == (0, "out")
+
+
+def _fake_paramiko(monkeypatch, fail_exec: set[int] | None = None) -> dict:
+    from gpu_k8s_copilot.gpu_monitor import ssh_runner
+
+    stats = {"connects": 0, "execs": 0, "closed": 0}
+    fail_exec = fail_exec or set()
+
+    class Transport:
+        def __init__(self) -> None:
+            self.active = True
+
+        def is_active(self) -> bool:
+            return self.active
+
+    class Stream:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+            self.channel = type("C", (), {"recv_exit_status": lambda _self: 0})()
+
+        def read(self) -> bytes:
+            return self.data
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.transport = Transport()
+
+        def set_missing_host_key_policy(self, _policy) -> None: ...
+
+        def connect(self, **_kwargs) -> None:
+            stats["connects"] += 1
+
+        def get_transport(self):
+            return self.transport
+
+        def close(self) -> None:
+            stats["closed"] += 1
+            self.transport.active = False
+
+        def exec_command(self, command, timeout=None):
+            stats["execs"] += 1
+            if stats["execs"] in fail_exec:
+                raise EOFError("connection reset")
+            return None, Stream(command.encode()), Stream(b"")
+
+    monkeypatch.setattr(ssh_runner.paramiko, "SSHClient", FakeClient)
+    return stats
+
+
+def test_paramiko_runner_reuses_one_connection_per_host(monkeypatch) -> None:
+    from gpu_k8s_copilot.config import HostConfig
+    from gpu_k8s_copilot.gpu_monitor.ssh_runner import ParamikoSSHRunner
+
+    stats = _fake_paramiko(monkeypatch)
+    runner = ParamikoSSHRunner()
+    a, b = HostConfig(name="a", host="10.0.0.1"), HostConfig(name="b", host="10.0.0.2")
+    for _ in range(2):  # two poll rounds, 3 commands each
+        for cmd in ("gpu", "apps", "ps"):
+            assert runner.run(a, cmd) == (0, cmd, "")
+    runner.run(b, "gpu")
+    assert stats["connects"] == 2
+    runner.close()
+    assert stats["closed"] == 2
+
+
+def test_paramiko_runner_reconnects_after_broken_connection(monkeypatch) -> None:
+    from gpu_k8s_copilot.config import HostConfig
+    from gpu_k8s_copilot.gpu_monitor.ssh_runner import ParamikoSSHRunner
+
+    stats = _fake_paramiko(monkeypatch, fail_exec={2})
+    runner = ParamikoSSHRunner()
+    host = HostConfig(name="a", host="10.0.0.1")
+    runner.run(host, "gpu")
+    with pytest.raises(EOFError):
+        runner.run(host, "apps")
+    assert runner.run(host, "apps") == (0, "apps", "")
+    assert stats["connects"] == 2

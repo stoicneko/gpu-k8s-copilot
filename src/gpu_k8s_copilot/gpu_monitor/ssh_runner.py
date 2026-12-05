@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Protocol
 
@@ -20,10 +21,66 @@ class SSHRunner(Protocol):
 
 
 class ParamikoSSHRunner:
-    """SSH command runner backed by Paramiko with strict timeouts."""
+    """SSH command runner backed by Paramiko with strict timeouts.
+
+    One connection per host is kept open and reused for every command, so a poll
+    (3 commands) pays the SSH handshake once instead of three times. Call close()
+    when done.
+    """
+
+    def __init__(self) -> None:
+        self._clients: dict[tuple[str, int, str], paramiko.SSHClient] = {}
+        self._lock = threading.Lock()
 
     def run(self, host: HostConfig, command: str) -> tuple[int, str, str]:
-        """Connect to a host via SSH, run a command, and close cleanly."""
+        """Run a command over the host's cached connection, connecting if needed."""
+        key = (host.host, host.port, host.username)
+        client = self._get_client(key, host)
+        try:
+            _, stdout, stderr = client.exec_command(
+                command, timeout=host.timeout_sec
+            )
+            # Drain output before waiting for the exit status: otherwise output larger
+            # than the channel window blocks the remote side and both ends deadlock.
+            out_text = stdout.read().decode("utf-8", errors="replace")
+            err_text = stderr.read().decode("utf-8", errors="replace")
+            exit_code = stdout.channel.recv_exit_status()
+            return exit_code, out_text, err_text
+        except Exception:
+            # Drop a possibly broken connection so the next call reconnects.
+            self._evict(key)
+            raise
+
+    def close(self) -> None:
+        """Close every cached connection."""
+        with self._lock:
+            clients, self._clients = list(self._clients.values()), {}
+        for client in clients:
+            client.close()
+
+    def _get_client(
+        self, key: tuple[str, int, str], host: HostConfig
+    ) -> paramiko.SSHClient:
+        with self._lock:
+            client = self._clients.get(key)
+        transport = client.get_transport() if client is not None else None
+        if transport is not None and transport.is_active():
+            return client
+        if client is not None:
+            self._evict(key)
+        client = self._connect(host)
+        with self._lock:
+            self._clients[key] = client
+        return client
+
+    def _evict(self, key: tuple[str, int, str]) -> None:
+        with self._lock:
+            client = self._clients.pop(key, None)
+        if client is not None:
+            client.close()
+
+    @staticmethod
+    def _connect(host: HostConfig) -> paramiko.SSHClient:
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         password = os.getenv(host.password_env) if host.password_env else None
@@ -43,17 +100,10 @@ class ParamikoSSHRunner:
                 look_for_keys=key_filename is None and password is None,
                 allow_agent=key_filename is None and password is None,
             )
-            _, stdout, stderr = client.exec_command(
-                command, timeout=host.timeout_sec
-            )
-            # Drain output before waiting for the exit status: otherwise output larger
-            # than the channel window blocks the remote side and both ends deadlock.
-            out_text = stdout.read().decode("utf-8", errors="replace")
-            err_text = stderr.read().decode("utf-8", errors="replace")
-            exit_code = stdout.channel.recv_exit_status()
-            return exit_code, out_text, err_text
-        finally:
+        except Exception:
             client.close()
+            raise
+        return client
 
 
 _MOCK_HOST_DATA: dict[str, dict[str, object]] = {

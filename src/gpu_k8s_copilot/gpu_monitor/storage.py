@@ -80,6 +80,10 @@ class MetricsStore:
                     );
                     CREATE INDEX IF NOT EXISTS idx_gpu_samples_lookup
                         ON gpu_samples (host_name, gpu_index, polled_at);
+                    -- polled_at is stored as uniform UTC ISO-8601 text, so string
+                    -- comparison orders it chronologically and can use this index.
+                    CREATE INDEX IF NOT EXISTS idx_gpu_samples_time
+                        ON gpu_samples (polled_at);
 
                     CREATE TABLE IF NOT EXISTS gpu_process_samples (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,14 +162,19 @@ class MetricsStore:
                 """
                 SELECT id, host_name, gpu_index, polled_at, util_pct
                 FROM gpu_samples
+                WHERE polled_at >= ?
                 ORDER BY host_name ASC, gpu_index ASC, polled_at ASC, id ASC
-                """
+                """,
+                (cutoff.isoformat(),),
             ).fetchall()
             proc_rows = conn.execute(
                 """
-                SELECT sample_id, username, mem_used_mb
-                FROM gpu_process_samples
-                """
+                SELECT p.sample_id, p.username, p.mem_used_mb
+                FROM gpu_process_samples AS p
+                JOIN gpu_samples AS s ON s.id = p.sample_id
+                WHERE s.polled_at >= ?
+                """,
+                (cutoff.isoformat(),),
             ).fetchall()
 
         procs_by_sample: dict[int, dict[str, float]] = defaultdict(

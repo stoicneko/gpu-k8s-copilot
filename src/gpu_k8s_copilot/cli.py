@@ -164,11 +164,15 @@ def gpu_poll(
     store = MetricsStore(effective_db)
     total_saved = 0
     latest_results = []
-    for round_idx in range(max(1, rounds)):
-        latest_results = poll_hosts(hosts, runner)
-        total_saved += store.record_poll_results(latest_results)
-        if round_idx < rounds - 1 and interval > 0:
-            time.sleep(interval)
+    try:
+        for round_idx in range(max(1, rounds)):
+            latest_results = poll_hosts(hosts, runner)
+            total_saved += store.record_poll_results(latest_results)
+            if round_idx < rounds - 1 and interval > 0:
+                time.sleep(interval)
+    finally:
+        if isinstance(runner, ParamikoSSHRunner):
+            runner.close()
 
     click.echo(render_poll_results(latest_results, fmt="table"))
     click.echo(f"Recorded {total_saved} GPU sample(s) to {effective_db}.")
