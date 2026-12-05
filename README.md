@@ -1,5 +1,7 @@
 # gpu-k8s-copilot
 
+[![CI](https://github.com/stoicneko/gpu-k8s-copilot/actions/workflows/ci.yml/badge.svg)](https://github.com/stoicneko/gpu-k8s-copilot/actions/workflows/ci.yml)
+
 面向多机 GPU 集群与 Kubernetes 的轻量化监控运维工具：通过非 root SSH 并发采集多卡实时利用率、显存与进程属主，使用 SQLite 完成精确到秒的 **Per-User GPU-Hours 账单统计** 与 **连续窗口空闲/僵尸卡识别**，并内置受 **三层安全护栏（GuardEngine）** 保护的 Kubernetes AI Copilot。
 
 ## 核心架构
@@ -96,6 +98,35 @@ gpu-ops chat --read-only
 | `gpu-ops k8s check` | 检查节点 GPU 容量与异常 Pod | `--namespace`, `--mock`, `--format table\|json` |
 | `gpu-ops guard demo` | 离线演示三层写入安全护栏 | `--mock`, `--read-only` |
 | `gpu-ops chat` | 启动交互式或脚本演示 Copilot | `--mock`, `--read-only`, `--db`, `--scripted-demo` |
+
+## 真机实测结果（脱敏）
+
+### AutoDL 双卡 RTX 3080 Ti：非 root 账号 SSH 采集
+
+以非 root 用户 `alice` 采集 3 轮（间隔 4s），GPU 1 被识别为“占显存但不计算”的僵尸卡：
+
+```text
+$ gpu-ops gpu poll
+| Host             | GPU | Model                      | Util%  | Memory (MiB) | Temp(C) | Owners      |
+| autodl-3080ti-2x | 0   | NVIDIA GeForce RTX 3080 Ti | 100.0% | 547/12288    | 71      | alice(1747) |
+| autodl-3080ti-2x | 1   | NVIDIA GeForce RTX 3080 Ti | 0.0%   | 4397/12288   | 29      | bob(1751)   |
+
+$ gpu-ops gpu idle --max-util 5 --min-samples 3 --format json
+[{"host_name": "autodl-3080ti-2x", "gpu_index": 1, "consecutive_idle_samples": 3,
+  "avg_util_pct": 0.0, "mem_used_mb": 4397.0, "category": "zombie_allocation", "owners": ["bob"]}]
+```
+
+### 双节点 kind 集群：RealK8sBackend + 写操作风控
+
+- 真实集群上查询异常 Pod 正常返回；对 `kube-system` 的写操作在 Gate 1（受保护命名空间策略）被拦截。
+- `scale_deployment` 经 `dry_run="All"` 预检后在人工确认处拒绝，线上副本数保持不变。
+
+### DeepSeek `deepseek-chat` Function Calling 联调
+
+> K8s 侧为 `MockK8sBackend` 场景数据，验证的是 LLM → 工具注册表 → `GuardEngine` 的真实调用链路。
+
+- 跨层只读排障：3 轮共 9 次只读工具调用（`list_abnormal_pods`、`get_gpu_ledger`、`list_idle_gpus`、`get_pod_events`、`get_pod_logs` 等），模型把僵尸占卡与 `Pending (Insufficient nvidia.com/gpu)` 的作业关联起来。
+- 写操作拦截：`scale_deployment default/trainer-api 2 -> 3` 预检通过后 `rejected_by_user`；`restart_deployment kube-system/coredns` 被策略直接 `blocked_policy`；两条决策均写入 JSONL 审计日志，模型没有把被拦截的操作说成已执行。
 
 ## 工程验证
 
