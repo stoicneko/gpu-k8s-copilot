@@ -150,6 +150,28 @@ $ gpu-ops gpu idle --max-util 5 --min-samples 3 --format json
   "avg_util_pct": 0.0, "mem_used_mb": 4397.0, "category": "zombie_allocation", "owners": ["bob"]}]
 ```
 
+### AutoDL 回归（2026-12-05）：cgroup 读取与非 K8s 进程兜底
+
+在加入按 Pod 计费、主机密钥校验之后（提交 `1bc5dac`），用同一台双卡实例做了一次回归。这次 SSH 用的是 root 账号、密钥认证；主机密钥来自用户首次手动 `ssh` 时已确认的 `known_hosts` 条目，没有加 `--trust-new-hosts`，即走默认的拒绝未知主机路径。GPU 0 上用一个 PyTorch 脚本占住约 2.3 GiB 显存、不做计算，GPU 1 空闲；实例本身就是容器，没有 kubelet。
+
+```text
+$ grep -H . /proc/2382/cgroup          # 实例上的真实值：不属于任何 K8s Pod
+/proc/2382/cgroup:0::/
+
+$ gpu-ops gpu poll --config hosts.yaml   # 两轮，间隔约 20 秒
+| GPU | Model                      | Util% | Memory (MiB) | Owners     |
+| 0   | NVIDIA GeForce RTX 3080 Ti | 0.0%  | 2349/12288   | root(2382) |
+| 1   | NVIDIA GeForce RTX 3080 Ti | 0.0%  | 3/12288      | -          |
+
+$ gpu-ops gpu ledger --by pod --format markdown
+| Pod       | GPU-Hours | Active Samples | Avg Util% | Peak Mem (MiB) |
+| host:root | 0.0144    | 2              | 0.0%      | 2340           |
+```
+
+- 新增的 cgroup 读取在真实主机上运行无误；非 K8s 进程正确记为 `host:root`，没有被误判到某个 Pod 上（`--by user` 结果同为 `root`，0.0144 GPU-Hours）。
+- 回归中发现一个 bug：没有 kubeconfig 时 `gpu poll --resolve-pods` 直接崩溃。已在 `3edde12` 修复（改为警告并继续采集）并补了回归测试；修复后没有再到实例上复测。
+- 真实 Pod 归属本身没有在 GPU 节点上验证，靠的是 CI 中 kind 节点上的 cgroup → Pod UID 校验。
+
 ### 双节点 kind 集群：RealK8sBackend + 写操作风控
 
 - 真实集群上查询异常 Pod 正常返回；对 `kube-system` 的写操作在 Gate 1（受保护命名空间策略）被拦截。
