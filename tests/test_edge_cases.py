@@ -76,3 +76,88 @@ def test_mutating_failure_after_confirmation_is_not_reported_executed(
 def test_idle_policy_rejects_non_positive_window(bad: int) -> None:
     with pytest.raises(ValidationError):
         IdlePolicy(min_consecutive_samples=bad)
+
+
+def _record(store: MetricsStore, host: str, ts, util: float, mem: float, user: str | None) -> None:
+    from gpu_k8s_copilot.gpu_monitor.models import GPUCardMetrics, GPUProcess, HostPollResult
+
+    procs = (
+        [GPUProcess(pid=1, username=user, mem_used_mb=mem, elapsed_sec=1, command="python")]
+        if user
+        else []
+    )
+    store.record_poll_results(
+        [
+            HostPollResult(
+                host_name=host,
+                polled_at=ts,
+                cards=[
+                    GPUCardMetrics(
+                        index=0, uuid=f"{host}-0", name="RTX", util_pct=util,
+                        mem_used_mb=mem, mem_total_mb=12288.0, temp_c=40.0, processes=procs,
+                    )
+                ],
+            )
+        ]
+    )
+
+
+def test_idle_detection_ignores_hosts_that_stopped_reporting() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    store = MetricsStore(":memory:")
+    t0 = datetime.now(timezone.utc) - timedelta(hours=2)
+    for i in range(3):  # removed-host: idle samples, then it disappears
+        _record(store, "removed-host", t0 + timedelta(minutes=5 * i), 0.0, 4000.0, "bob")
+    for i in range(13):  # live-host keeps reporting for another hour
+        _record(store, "live-host", t0 + timedelta(minutes=5 * i), 0.0, 0.0, None)
+
+    alerts = store.detect_idle_gpus(IdlePolicy())
+    assert [a.host_name for a in alerts] == ["live-host"]
+
+
+def test_first_sample_uses_observed_cadence_not_default_interval() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    store = MetricsStore(":memory:")
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=5)
+    for i in range(3):  # polled every 4s, e.g. `gpu poll --rounds 3 --interval 4`
+        _record(store, "n1", t0 + timedelta(seconds=4 * i), 100.0, 500.0, "alice")
+
+    rows = store.summarize_user_gpu_hours(hours=1.0, default_interval_sec=300)
+    assert rows[0].gpu_hours == round(12 / 3600.0, 4)
+
+
+def test_paramiko_runner_drains_output_before_waiting_for_exit(monkeypatch) -> None:
+    # Waiting for the exit status before reading stdout deadlocks once the remote
+    # output exceeds the SSH channel window: the remote side blocks on write.
+    from gpu_k8s_copilot.config import HostConfig
+    from gpu_k8s_copilot.gpu_monitor import ssh_runner
+
+    state = {"stdout_read": False}
+
+    class FakeChannel:
+        def recv_exit_status(self) -> int:
+            assert state["stdout_read"], "exit status awaited before stdout was drained"
+            return 0
+
+    class FakeStream:
+        def __init__(self, data: bytes, is_stdout: bool) -> None:
+            self.data, self.is_stdout, self.channel = data, is_stdout, FakeChannel()
+
+        def read(self) -> bytes:
+            if self.is_stdout:
+                state["stdout_read"] = True
+            return self.data
+
+    class FakeClient:
+        def set_missing_host_key_policy(self, _policy) -> None: ...
+        def connect(self, **_kwargs) -> None: ...
+        def close(self) -> None: ...
+
+        def exec_command(self, _command, timeout=None):
+            return None, FakeStream(b"out", True), FakeStream(b"", False)
+
+    monkeypatch.setattr(ssh_runner.paramiko, "SSHClient", FakeClient)
+    rc, out, _ = ssh_runner.ParamikoSSHRunner().run(HostConfig(name="h", host="h"), "true")
+    assert (rc, out) == (0, "out")

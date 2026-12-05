@@ -29,6 +29,7 @@ class IdlePolicy(BaseModel):
     max_util_pct: float = 5.0
     min_consecutive_samples: int = Field(default=3, ge=1)
     zombie_mem_mb: int = 512
+    stale_after_sec: int = Field(default=900, ge=1)
 
 
 class GuardPolicy(BaseModel):

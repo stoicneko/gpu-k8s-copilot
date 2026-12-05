@@ -22,6 +22,7 @@ idle_policy:
   max_util_pct: 5.0
   min_consecutive_samples: 3
   zombie_mem_mb: 512
+  stale_after_sec: 900  # ignore GPUs whose latest sample lags the newest sample by more than this
 
 guard_policy:
   read_only_mode: false

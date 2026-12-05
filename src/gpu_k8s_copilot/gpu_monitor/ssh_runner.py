@@ -46,9 +46,11 @@ class ParamikoSSHRunner:
             _, stdout, stderr = client.exec_command(
                 command, timeout=host.timeout_sec
             )
-            exit_code = stdout.channel.recv_exit_status()
+            # Drain output before waiting for the exit status: otherwise output larger
+            # than the channel window blocks the remote side and both ends deadlock.
             out_text = stdout.read().decode("utf-8", errors="replace")
             err_text = stderr.read().decode("utf-8", errors="replace")
+            exit_code = stdout.channel.recv_exit_status()
             return exit_code, out_text, err_text
         finally:
             client.close()

@@ -193,14 +193,14 @@ class MetricsStore:
 
         max_delta_sec = 2 * default_interval_sec
         for samples in grouped.values():
-            prev_ts: datetime | None = None
-            for sample_id, ts, util_pct in samples:
-                if prev_ts is None:
-                    delta_sec = float(default_interval_sec)
-                else:
-                    raw_delta = (ts - prev_ts).total_seconds()
-                    delta_sec = min(max(0.0, raw_delta), float(max_delta_sec))
-                prev_ts = ts
+            deltas = [
+                min(max(0.0, (cur[1] - prev[1]).total_seconds()), float(max_delta_sec))
+                for prev, cur in zip(samples, samples[1:])
+            ]
+            # The first sample has no predecessor: assume the series' own cadence,
+            # falling back to the default interval only for a single sample.
+            deltas.insert(0, deltas[0] if deltas else float(default_interval_sec))
+            for (sample_id, _ts, util_pct), delta_sec in zip(samples, deltas):
 
                 owners_mem = procs_by_sample.get(sample_id)
                 if not owners_mem:
@@ -239,13 +239,19 @@ class MetricsStore:
                 ORDER BY host_name ASC, gpu_index ASC
                 """
             ).fetchall()
+            newest_row = conn.execute("SELECT MAX(polled_at) FROM gpu_samples").fetchone()
+            stale_before = (
+                _parse_utc_iso(str(newest_row[0])) - timedelta(seconds=policy.stale_after_sec)
+                if newest_row[0] is not None
+                else None
+            )
 
             for key in gpu_keys:
                 host_name = str(key["host_name"])
                 gpu_index = int(key["gpu_index"])
                 recent = conn.execute(
                     """
-                    SELECT id, gpu_name, util_pct, mem_used_mb
+                    SELECT id, polled_at, gpu_name, util_pct, mem_used_mb
                     FROM gpu_samples
                     WHERE host_name = ? AND gpu_index = ?
                     ORDER BY polled_at DESC, id DESC
@@ -255,6 +261,12 @@ class MetricsStore:
                 ).fetchall()
 
                 if len(recent) < policy.min_consecutive_samples:
+                    continue
+                # A host that stopped reporting (removed, unreachable) must not keep
+                # raising alerts from its last known samples.
+                if stale_before is not None and _parse_utc_iso(
+                    str(recent[0]["polled_at"])
+                ) < stale_before:
                     continue
                 if not all(
                     float(row["util_pct"]) <= policy.max_util_pct for row in recent
