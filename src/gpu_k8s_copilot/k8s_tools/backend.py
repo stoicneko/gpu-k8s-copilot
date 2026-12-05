@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -70,9 +71,10 @@ class K8sBackend(Protocol):
 class RealK8sBackend:
     """Kubernetes backend backed by the official Python client."""
 
-    def __init__(self) -> None:
+    def __init__(self, kubeconfig: str | None = None) -> None:
+        cfg_file = kubeconfig or os.getenv("KUBECONFIG") or None
         try:
-            config.load_kube_config()
+            config.load_kube_config(config_file=cfg_file)
         except Exception:
             config.load_incluster_config()
         self.core_v1 = client.CoreV1Api()
