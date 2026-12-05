@@ -150,6 +150,12 @@ _MOCK_HOST_DATA: dict[str, dict[str, object]] = {
         "ps": {
             41201: "41201 alice 5420 python",
         },
+        # alice's job runs in a K8s pod (systemd cgroup driver: UID dashes -> underscores).
+        "cgroup": {
+            41201: "0::/kubepods.slice/kubepods-burstable.slice/"
+            "kubepods-burstable-pod6f1c2a9e_3b4d_4e5f_8a7b_9c0d1e2f3a4b.slice/"
+            "cri-containerd-4c1f9a.scope",
+        },
     },
     "gpu-node-02": {
         "gpus": [
@@ -161,6 +167,10 @@ _MOCK_HOST_DATA: dict[str, dict[str, object]] = {
         ],
         "ps": {
             51890: "51890 bob 19400 python",
+        },
+        # bob runs directly on the host, outside Kubernetes.
+        "cgroup": {
+            51890: "0::/user.slice/user-1001.slice/session-3.scope",
         },
     },
 }
@@ -208,6 +218,16 @@ class MockSSHRunner:
                 raw_pid = raw_pid.strip()
                 if raw_pid.isdigit() and int(raw_pid) in ps_map:
                     lines.append(str(ps_map[int(raw_pid)]))
+            return 0, ("\n".join(lines) + "\n") if lines else "", ""
+
+        if command.startswith("grep -H . "):
+            cg_map = node["cgroup"]
+            assert isinstance(cg_map, dict)
+            lines = []
+            for path in command.split()[3:]:
+                raw_pid = path.split("/")[2]
+                if raw_pid.isdigit() and int(raw_pid) in cg_map:
+                    lines.append(f"{path}:{cg_map[int(raw_pid)]}")
             return 0, ("\n".join(lines) + "\n") if lines else "", ""
 
         return 1, "", f"Unsupported mock command: {command}"

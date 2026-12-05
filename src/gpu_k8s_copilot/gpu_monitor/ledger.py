@@ -63,7 +63,9 @@ def render_poll_results(results: list[HostPollResult], fmt: str = "table") -> st
             continue
         for card in res.cards:
             owners = ", ".join(
-                f"{p.username}({p.pid})" for p in card.processes
+                f"{p.username}({p.pid})"
+                + (f" {p.pod_namespace}/{p.pod_name}" if p.pod_name else "")
+                for p in card.processes
             ) or "-"
             temp_str = f"{card.temp_c:.0f}" if card.temp_c is not None else "N/A"
             rows.append(
@@ -81,9 +83,11 @@ def render_poll_results(results: list[HostPollResult], fmt: str = "table") -> st
     return _render(fmt, "GPU Cluster Snapshot", results, headers, rows)
 
 
-def render_user_ledger(rows: list[UserUsageRow], fmt: str = "table") -> str:
-    """Render per-user GPU-hour accounting summary."""
-    headers = ["User", "GPU-Hours", "Active Samples", "Avg Util%", "Peak Mem (MiB)"]
+def render_user_ledger(
+    rows: list[UserUsageRow], fmt: str = "table", owner_label: str = "User"
+) -> str:
+    """Render the GPU-hour ledger; owner_label names the group column."""
+    headers = [owner_label, "GPU-Hours", "Active Samples", "Avg Util%", "Peak Mem (MiB)"]
     table_rows = [
         [
             row.username,
@@ -95,7 +99,7 @@ def render_user_ledger(rows: list[UserUsageRow], fmt: str = "table") -> str:
         for row in rows
     ]
 
-    return _render(fmt, "User GPU-Hour Ledger", rows, headers, table_rows)
+    return _render(fmt, f"{owner_label} GPU-Hour Ledger", rows, headers, table_rows)
 
 
 def render_idle_alerts(alerts: list[IdleGPUAlert], fmt: str = "table") -> str:

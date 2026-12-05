@@ -95,7 +95,18 @@ gpu-ops chat --mock
 gpu-ops chat --read-only
 ```
 
-### 3. 最小权限 RBAC 与提示词注入防护
+### 3. 按 Kubernetes Pod / Namespace 计费
+
+容器里的 GPU 进程在宿主机上往往属于 root 或容器内 UID，按 Linux 用户计费会失真。采集时会顺带通过同一条 SSH 连接读取 GPU 进程的 `/proc/<pid>/cgroup`（普通用户可读，节点上**不需要安装任何组件**），从 kubelet 的 cgroup 命名中解析出 Pod UID（同时兼容 cgroupfs 与 systemd 两种驱动）；加 `--resolve-pods` 时再用 K8s API 把 UID 解析成 `namespace/pod` 并**在采集时落库**，因为训练 Pod 结束后就查不到了。
+
+```bash
+gpu-ops gpu poll --config configs/hosts.yaml --resolve-pods     # 需要 KUBECONFIG，权限只要 list pods
+gpu-ops gpu ledger --by namespace                                # 或 --by pod / --by user
+```
+
+不在 Kubernetes 里的进程（裸机、纯 Docker）记为 `host:<用户>`；采集时没解析到名称的 Pod 记为 `pod-uid:<uid>`。离线演示：`gpu-ops gpu poll --mock --resolve-pods` 中 alice 的任务属于 `ml-team/llama-finetune-0`，bob 是裸机进程。CI 的 kind 任务会在真实 kubelet 节点上校验 cgroup 解析出的 UID 与 API 返回的 Pod UID 一致。AI 助手的 `get_gpu_ledger` 工具同样支持 `group_by`。
+
+### 4. 最小权限 RBAC 与提示词注入防护
 
 GuardEngine 是应用层的纵深防御，真正的权限边界是 kubeconfig。[deploy/rbac.yaml](deploy/rbac.yaml) 提供专用 ServiceAccount：集群级只读（pods / pods/log / events / nodes），写权限（deployment get/patch、deployments/scale patch、pod delete）只按命名空间授予，示例只开放 `default`。
 
@@ -113,8 +124,8 @@ Pod 日志、Events 等工具返回内容会被标记为不可信数据（tool �
 
 | 命令 | 说明 | 关键参数 |
 | --- | --- | --- |
-| `gpu-ops gpu poll` | 并发采集多机 `nvidia-smi` 与 `ps` 属主 | `--config`, `--db`, `--mock`, `--rounds`, `--interval`, `--trust-new-hosts` |
-| `gpu-ops gpu ledger` | 统计用户 GPU-Hours 与峰值显存（多人共卡按各自进程显存占比分摊，显存未知时平分） | `--db`, `--hours`, `--format table\|markdown\|json` |
+| `gpu-ops gpu poll` | 并发采集多机 `nvidia-smi`、`ps` 属主与进程 cgroup（Pod UID） | `--config`, `--db`, `--mock`, `--rounds`, `--interval`, `--trust-new-hosts`, `--resolve-pods` |
+| `gpu-ops gpu ledger` | 统计用户 GPU-Hours 与峰值显存（多人共卡按各自进程显存占比分摊，显存未知时平分） | `--db`, `--hours`, `--by user\|namespace\|pod`, `--format table\|markdown\|json` |
 | `gpu-ops gpu idle` | 识别 `zombie_allocation` 与 `unallocated_idle` | `--db`, `--max-util`, `--min-samples`, `--format table\|json` |
 | `gpu-ops gpu prune` | 按保留天数删除旧样本（进程样本级联删除） | `--db`, `--keep-days`（默认 30） |
 | `gpu-ops gpu health` | 采集心跳：任一主机最新样本超时或从未采到即退出码 2，可直接接 cron 告警 | `--db`, `--config`, `--max-age-sec`（默认 900） |

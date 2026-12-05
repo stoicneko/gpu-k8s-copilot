@@ -7,6 +7,7 @@ skipped everywhere else unless GPU_OPS_K8S_INTEGRATION=1.
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 from collections.abc import Callable
 from typing import Any
@@ -77,6 +78,24 @@ def test_dry_run_changes_nothing_then_real_scale_applies(backend) -> None:
     assert backend.scale_deployment("it-web", "default", replicas=2)["dry_run_passed"]
     assert _replicas(backend) == 2
     backend.scale_deployment("it-web", "default", replicas=1)
+
+
+def test_cgroup_parser_finds_real_pod_uids_on_the_kind_node(backend) -> None:
+    """The pod-billing path end to end: real kubelet cgroup names -> UID -> pod name."""
+    from gpu_k8s_copilot.gpu_monitor.collector import parse_pod_uids
+
+    node = os.getenv("KIND_NODE_CONTAINER")
+    if not node:
+        pytest.skip("KIND_NODE_CONTAINER not set")
+    out = subprocess.run(
+        ["docker", "exec", node, "sh", "-c", "grep -H . /proc/[0-9]*/cgroup 2>/dev/null"],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    found = set(parse_pod_uids(out).values())
+    index = backend.pod_uid_index()  # as the ServiceAccount: needs only `list pods`
+    it_web = {uid for uid, (ns, name) in index.items() if ns == "default" and name.startswith("it-web-")}
+    assert it_web, index
+    assert it_web <= found, f"pod UIDs {it_web} not found in node cgroups"
 
 
 def test_rbac_forbids_writes_outside_the_granted_namespace(backend) -> None:

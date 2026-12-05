@@ -27,7 +27,7 @@ from gpu_k8s_copilot.config import (
     LLMConfig,
     load_hosts_config,
 )
-from gpu_k8s_copilot.gpu_monitor.collector import poll_hosts
+from gpu_k8s_copilot.gpu_monitor.collector import poll_hosts, resolve_pod_names
 from gpu_k8s_copilot.gpu_monitor.ledger import (
     render_idle_alerts,
     render_poll_results,
@@ -62,8 +62,10 @@ def _seed_mock_telemetry(store: MetricsStore, samples: int = 3) -> None:
     runner = MockSSHRunner()
     hosts = default_mock_hosts()
     base_time = datetime.now(timezone.utc) - timedelta(minutes=5 * samples)
+    uid_index = MockK8sBackend().pod_uid_index()
     for idx in range(samples):
         results = poll_hosts(hosts, runner)
+        resolve_pod_names(results, uid_index)
         stamped = [
             res.model_copy(update={"polled_at": base_time + timedelta(minutes=5 * idx)})
             for res in results
@@ -150,6 +152,12 @@ def gpu() -> None:
     help="Record unknown host keys in ~/.ssh/known_hosts on first contact "
     "(default: reject hosts not already in known_hosts).",
 )
+@click.option(
+    "--resolve-pods",
+    is_flag=True,
+    help="Resolve pod UIDs found in process cgroups to namespace/pod via the K8s API "
+    "(KUBECONFIG; MockK8sBackend with --mock), so `gpu ledger --by` can bill pods.",
+)
 def gpu_poll(
     config_path: str | None,
     db_path: str,
@@ -157,6 +165,7 @@ def gpu_poll(
     rounds: int,
     interval: float,
     trust_new_hosts: bool,
+    resolve_pods: bool,
 ) -> None:
     """Poll GPU metrics from hosts via SSH (or mock runner) and save to SQLite."""
     app_cfg = load_hosts_config(config_path) if config_path else AppConfig()
@@ -169,11 +178,21 @@ def gpu_poll(
         runner = ParamikoSSHRunner(trust_new_hosts=trust_new_hosts)
 
     store = MetricsStore(effective_db)
+    k8s_backend = None
+    if resolve_pods:
+        k8s_backend = MockK8sBackend() if isinstance(runner, MockSSHRunner) else RealK8sBackend()
     total_saved = 0
     latest_results = []
     try:
         for round_idx in range(max(1, rounds)):
             latest_results = poll_hosts(hosts, runner)
+            if k8s_backend is not None and any(
+                p.pod_uid for r in latest_results for c in r.cards for p in c.processes
+            ):
+                try:
+                    resolve_pod_names(latest_results, k8s_backend.pod_uid_index())
+                except Exception as exc:  # keep collecting; UIDs are still stored
+                    click.echo(f"WARN: could not resolve pod names: {exc}", err=True)
             total_saved += store.record_poll_results(latest_results)
             if round_idx < rounds - 1 and interval > 0:
                 time.sleep(interval)
@@ -195,11 +214,19 @@ def gpu_poll(
     default="table",
     show_default=True,
 )
-def gpu_ledger(db_path: str, hours: float, fmt: str) -> None:
-    """Show per-user GPU-hour accounting from SQLite telemetry."""
+@click.option(
+    "--by",
+    "group_by",
+    type=click.Choice(["user", "namespace", "pod"]),
+    default="user",
+    show_default=True,
+    help="Bill Linux users, or K8s namespaces/pods (non-K8s processes show as host:<user>).",
+)
+def gpu_ledger(db_path: str, hours: float, fmt: str, group_by: str) -> None:
+    """Show GPU-hour accounting per user, namespace or pod from SQLite telemetry."""
     store = MetricsStore(db_path)
-    rows = store.summarize_user_gpu_hours(hours=hours)
-    click.echo(render_user_ledger(rows, fmt=fmt))
+    rows = store.summarize_user_gpu_hours(hours=hours, group_by=group_by)
+    click.echo(render_user_ledger(rows, fmt=fmt, owner_label=group_by.capitalize()))
 
 
 @gpu.command("idle")

@@ -16,6 +16,10 @@ class GPUProcess(BaseModel):
     mem_used_mb: float
     elapsed_sec: int
     command: str
+    # Set when /proc/<pid>/cgroup shows a Kubernetes pod; name resolved via the K8s API.
+    pod_uid: str | None = None
+    pod_namespace: str | None = None
+    pod_name: str | None = None
 
 
 class GPUCardMetrics(BaseModel):
@@ -41,7 +45,12 @@ class HostPollResult(BaseModel):
 
 
 class UserUsageRow(BaseModel):
-    """Aggregated GPU-hour usage summary for a single user."""
+    """Aggregated GPU-hour usage for one owner.
+
+    `username` holds the ledger's group key: a Linux user (group_by="user"), a
+    namespace, or "namespace/pod". Non-K8s processes show as "host:<user>" and pods
+    whose name was never resolved as "pod-uid:<uid>".
+    """
 
     username: str
     gpu_hours: float

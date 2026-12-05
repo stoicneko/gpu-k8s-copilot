@@ -28,8 +28,8 @@ def build_tool_registry(
 ) -> dict[str, ToolSpec]:
     """Build the full 9-tool registry (6 read-only, 3 guarded mutating)."""
 
-    def _get_gpu_ledger(hours: float = 24.0) -> list[dict[str, Any]]:
-        rows = metrics_store.summarize_user_gpu_hours(hours=hours)
+    def _get_gpu_ledger(hours: float = 24.0, group_by: str = "user") -> list[dict[str, Any]]:
+        rows = metrics_store.summarize_user_gpu_hours(hours=hours, group_by=group_by)
         return [row.model_dump(mode="json") for row in rows]
 
     def _list_idle_gpus() -> list[dict[str, Any]]:
@@ -67,7 +67,7 @@ def build_tool_registry(
         ),
         ToolSpec(
             name="get_gpu_ledger",
-            description="Query per-user GPU-hour usage accounting from SQLite telemetry.",
+            description="Query GPU-hour usage accounting per Linux user, K8s namespace, or pod from SQLite telemetry.",
             access_level=ToolAccessLevel.READ_ONLY,
             args_schema=GetGpuLedgerArgs,
             handler=_get_gpu_ledger,

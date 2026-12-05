@@ -39,6 +39,10 @@ class K8sBackend(Protocol):
         """Return node condition summaries and GPU allocatable capacity."""
         ...
 
+    def pod_uid_index(self) -> dict[str, tuple[str, str]]:
+        """Map every pod UID in the cluster to (namespace, name) for GPU billing."""
+        ...
+
     def scale_deployment(
         self,
         name: str,
@@ -196,6 +200,11 @@ class RealK8sBackend:
                 }
             )
         return result
+
+    def pod_uid_index(self) -> dict[str, tuple[str, str]]:
+        """Map every pod UID to (namespace, name); needs only `list pods`."""
+        pods = self.core_v1.list_pod_for_all_namespaces()
+        return {p.metadata.uid: (p.metadata.namespace, p.metadata.name) for p in pods.items}
 
     def scale_deployment(
         self,
@@ -403,6 +412,10 @@ class MockK8sBackend:
             ),
             ("default", "llm-eval-job"): "",
         }
+        # alice's GPU job on gpu-node-01 runs in this pod (see MockSSHRunner cgroups).
+        self.pod_uids: dict[str, tuple[str, str]] = {
+            "6f1c2a9e-3b4d-4e5f-8a7b-9c0d1e2f3a4b": ("ml-team", "llama-finetune-0"),
+        }
         self.deployments: dict[tuple[str, str], dict[str, Any]] = {
             ("default", "trainer-api"): {
                 "namespace": "default",
@@ -455,6 +468,10 @@ class MockK8sBackend:
     def get_node_status(self) -> list[dict[str, Any]]:
         """Return mock cluster node health and GPU allocations."""
         return deepcopy(self.nodes)
+
+    def pod_uid_index(self) -> dict[str, tuple[str, str]]:
+        """Return the UIDs of mock pods (matches MockSSHRunner's cgroup output)."""
+        return dict(self.pod_uids)
 
     def scale_deployment(
         self,

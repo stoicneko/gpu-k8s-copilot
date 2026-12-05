@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -47,13 +49,17 @@ class GetNodeStatusArgs(BaseModel):
 
 
 class GetGpuLedgerArgs(BaseModel):
-    """Arguments for querying per-user GPU-hour accounting."""
+    """Arguments for querying GPU-hour accounting."""
 
     hours: float = Field(
         default=24.0,
         gt=0,
         le=720,
         description="Trailing lookback window in hours (0-720).",
+    )
+    group_by: Literal["user", "namespace", "pod"] = Field(
+        default="user",
+        description="Bill Linux users, K8s namespaces, or namespace/pod.",
     )
 
 

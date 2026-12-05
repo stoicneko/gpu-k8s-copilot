@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
 from gpu_k8s_copilot.config import IdlePolicy
 from gpu_k8s_copilot.gpu_monitor.models import (
@@ -15,6 +16,24 @@ from gpu_k8s_copilot.gpu_monitor.models import (
     IdleGPUAlert,
     UserUsageRow,
 )
+
+
+POD_COLUMNS = ("pod_uid", "pod_namespace", "pod_name")
+GroupBy = Literal["user", "namespace", "pod"]
+
+
+def _owner_key(row: sqlite3.Row, group_by: GroupBy) -> str:
+    """Billing owner of one process sample under the chosen grouping."""
+    username = str(row["username"])
+    if group_by == "user":
+        return username
+    if row["pod_namespace"]:
+        if group_by == "namespace":
+            return str(row["pod_namespace"])
+        return f"{row['pod_namespace']}/{row['pod_name']}"
+    if row["pod_uid"]:
+        return f"pod-uid:{row['pod_uid']}"
+    return f"host:{username}"  # not in Kubernetes: bill the Linux user
 
 
 def _parse_utc_iso(raw: str) -> datetime:
@@ -99,6 +118,13 @@ class MetricsStore:
                         ON gpu_process_samples (sample_id);
                     """
                 )
+                # Pod attribution columns, added in place so existing databases upgrade.
+                existing = {
+                    r["name"] for r in conn.execute("PRAGMA table_info(gpu_process_samples)")
+                }
+                for col in POD_COLUMNS:
+                    if col not in existing:
+                        conn.execute(f"ALTER TABLE gpu_process_samples ADD COLUMN {col} TEXT")
 
     def record_poll_results(self, results: list[HostPollResult]) -> int:
         """Persist GPU card and process samples from host poll results."""
@@ -136,8 +162,9 @@ class MetricsStore:
                                 """
                                 INSERT INTO gpu_process_samples (
                                     sample_id, pid, username, mem_used_mb,
-                                    elapsed_sec, command
-                                ) VALUES (?, ?, ?, ?, ?, ?)
+                                    elapsed_sec, command,
+                                    pod_uid, pod_namespace, pod_name
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
                                 (
                                     sample_id,
@@ -146,6 +173,9 @@ class MetricsStore:
                                     proc.mem_used_mb,
                                     proc.elapsed_sec,
                                     proc.command,
+                                    proc.pod_uid,
+                                    proc.pod_namespace,
+                                    proc.pod_name,
                                 ),
                             )
         return inserted
@@ -172,8 +202,9 @@ class MetricsStore:
         self,
         hours: float = 24.0,
         default_interval_sec: int = 300,
+        group_by: GroupBy = "user",
     ) -> list[UserUsageRow]:
-        """Aggregate per-user GPU-hours over the trailing lookback window."""
+        """Aggregate GPU-hours per user, namespace or pod over the lookback window."""
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
         with self._get_conn() as conn:
             sample_rows = conn.execute(
@@ -187,7 +218,8 @@ class MetricsStore:
             ).fetchall()
             proc_rows = conn.execute(
                 """
-                SELECT p.sample_id, p.username, p.mem_used_mb
+                SELECT p.sample_id, p.username, p.mem_used_mb,
+                       p.pod_uid, p.pod_namespace, p.pod_name
                 FROM gpu_process_samples AS p
                 JOIN gpu_samples AS s ON s.id = p.sample_id
                 WHERE s.polled_at >= ?
@@ -199,7 +231,7 @@ class MetricsStore:
             lambda: defaultdict(float)
         )
         for row in proc_rows:
-            procs_by_sample[int(row["sample_id"])][str(row["username"])] += float(
+            procs_by_sample[int(row["sample_id"])][_owner_key(row, group_by)] += float(
                 row["mem_used_mb"]
             )
 
